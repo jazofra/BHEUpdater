@@ -98,6 +98,54 @@ agent service account must be a local administrator on that server.
 If one collector fails, the updater still processes the other collector. The
 job then fails and publishes a result containing each collector's outcome.
 
+## Logging
+
+Every run writes a log file to
+`C:\ProgramData\BloodHoundCollectorUpdater\logs\Updater-<yyyyMMdd-HHmmss>-<PID>.log`
+(next to the SharpHound installer logs). It records the account and PowerShell
+version used, each API call, the installed and available version of every
+collector, downloads, hash and signature checks, service stops and starts,
+installer exit codes, rollbacks, the final result per collector, and the exit
+code. Token values are never logged.
+
+Example of a run where nothing needed updating:
+
+```text
+2026-11-30 13:01:55.102+01:00 [INFO   ] Updater started on SENSOR01 as NT AUTHORITY\SYSTEM (PowerShell 5.1.20348.2849, PID 4120).
+2026-11-30 13:01:55.180+01:00 [INFO   ] Starting collector update. Tenant: https://TENANT.bloodhoundenterprise.io; collectors: SharpHound, AzureHound; check-only: False; force: False.
+2026-11-30 13:01:55.191+01:00 [INFO   ] HTTP GET /api/version
+2026-11-30 13:01:55.540+01:00 [INFO   ] Authenticated to BloodHound Enterprise (API v2).
+...
+2026-11-30 13:01:57.012+01:00 [INFO   ] SharpHound: UpToDate (installed 2.13.0, available 2.13.0)
+2026-11-30 13:01:57.013+01:00 [INFO   ] AzureHound: UpToDate (installed 2.5.0, available 2.5.0)
+2026-11-30 13:01:57.014+01:00 [INFO   ] Updater finished with exit code 0.
+```
+
+Options:
+
+- `-LogDirectory <path>` writes logs elsewhere;
+- `-LogRetentionDays <n>` deletes `Updater-*.log` files older than `n` days
+  (default 30);
+- `-NoLog` disables the log file.
+
+Add `-Verbose` to also print the log lines to the console.
+
+## Windows Task Scheduler
+
+The task's *Last Run Result* only reflects the PowerShell process exit code.
+Start the script with `-File` so a failed run is reported as `0x1` instead of
+`0x0`:
+
+```text
+Program:   C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe
+Arguments: -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\BHEUpdater\Update-BloodHoundCollectors.ps1"
+```
+
+`BHE_URL`, `BHE_TOKEN_ID` and `BHE_TOKEN_KEY` must be visible to the account
+that runs the task (for `SYSTEM`, machine-level environment variables). If they
+are missing, the log contains `TokenKey is required...` and the run exits with
+code 1. Check the newest `Updater-*.log` after a run to confirm what happened.
+
 ## Failure and rollback behavior
 
 Downloads and signature checks happen before service interruption.

@@ -177,6 +177,31 @@ Describe 'Package validation' {
     }
 }
 
+Describe 'Logging' {
+    AfterEach {
+        Set-BhLogFile -Path $null
+    }
+
+    It 'appends timestamped, levelled lines to the configured log file' {
+        $logPath = Join-Path $TestDrive 'logs\Updater-test.log'
+        Set-BhLogFile -Path $logPath
+
+        Write-BhLog 'first message'
+        Write-BhLog -Level Error 'second message'
+
+        $lines = @(Get-Content -LiteralPath $logPath)
+        $lines.Count | Should -Be 2
+        $lines[0] | Should -Match '^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}.* \[INFO   \] first message$'
+        $lines[1] | Should -Match '\[ERROR  \] second message$'
+    }
+
+    It 'does nothing when no log file is configured' {
+        Set-BhLogFile -Path $null
+        { Write-BhLog 'not written' } | Should -Not -Throw
+        Get-BhLogFile | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'Update disposition' {
     It 'does not downgrade a newer installed collector' {
         Get-BhUpdateDisposition `

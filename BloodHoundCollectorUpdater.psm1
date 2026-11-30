@@ -1,6 +1,67 @@
 Set-StrictMode -Version Latest
 
 $script:InvariantCulture = [System.Globalization.CultureInfo]::InvariantCulture
+$script:BhLogPath = $null
+
+function Set-BhLogFile {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [AllowEmptyString()]
+        [string] $Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        $script:BhLogPath = $null
+        return
+    }
+
+    $directory = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($directory)) {
+        $null = New-Item -ItemType Directory -Path $directory -Force
+    }
+    $script:BhLogPath = [IO.Path]::GetFullPath($Path)
+}
+
+function Get-BhLogFile {
+    [CmdletBinding()]
+    param()
+
+    return $script:BhLogPath
+}
+
+function Write-BhLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory, Position = 0)]
+        [AllowEmptyString()]
+        [string] $Message,
+
+        [ValidateSet('Info', 'Warning', 'Error')]
+        [string] $Level = 'Info'
+    )
+
+    if ($Level -eq 'Warning') {
+        Write-Warning $Message
+    }
+    else {
+        Write-Verbose $Message
+    }
+
+    if ([string]::IsNullOrWhiteSpace($script:BhLogPath)) {
+        return
+    }
+
+    $timestamp = [DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss.fffzzz', $script:InvariantCulture)
+    $line = '{0} [{1,-7}] {2}{3}' -f $timestamp, $Level.ToUpperInvariant(), $Message, [Environment]::NewLine
+    try {
+        [IO.File]::AppendAllText($script:BhLogPath, $line, [Text.UTF8Encoding]::new($false))
+    }
+    catch {
+        # Logging must never break an update.
+        Write-Verbose "Could not write to log file '$($script:BhLogPath)': $($_.Exception.Message)"
+    }
+}
 
 function Get-BhPropertyValue {
     [CmdletBinding()]
@@ -189,6 +250,7 @@ function Invoke-BhApiRequest {
         $request.ContentType = 'application/json'
     }
 
+    Write-BhLog "HTTP $Method $($target.AbsolutePath)"
     try {
         if ($OutFile) {
             $request.OutFile = $OutFile
@@ -206,6 +268,7 @@ function Invoke-BhApiRequest {
         return Invoke-RestMethod @request
     }
     catch {
+        Write-BhLog -Level Error "HTTP $Method $($target.AbsolutePath) failed: $($_.Exception.Message)"
         throw "BloodHound API request failed for $($target.AbsolutePath): $($_.Exception.Message)"
     }
 }
@@ -384,6 +447,7 @@ function Receive-BhCollectorPackage {
         [string] $AllowedPublisher = 'Specter Ops, Inc.'
     )
 
+    Write-BhLog "Downloading $Collector package '$($Asset.name)' to '$StagingDirectory'."
     $null = New-Item -ItemType Directory -Path $StagingDirectory -Force
     $archivePath = Join-Path $StagingDirectory ([IO.Path]::GetFileName([string] $Asset.name))
     $checksumPath = "$archivePath.sha256"
@@ -407,6 +471,7 @@ function Receive-BhCollectorPackage {
     if ($actualHash -ne $expectedHash) {
         throw "SHA-256 mismatch for '$($Asset.name)'. Expected $expectedHash, got $actualHash."
     }
+    Write-BhLog "SHA-256 verified for '$($Asset.name)': $actualHash"
 
     $extractPath = Join-Path $StagingDirectory 'extracted'
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractPath -Force
@@ -426,6 +491,7 @@ function Receive-BhCollectorPackage {
     $null = Assert-BhAuthenticodeSignature `
         -Path $executables[0].FullName `
         -AllowedPublisher $AllowedPublisher
+    Write-BhLog "Authenticode signature verified for '$($executables[0].Name)' (publisher '$AllowedPublisher')."
 
     return [pscustomobject]@{
         ArchivePath   = $archivePath
@@ -526,6 +592,7 @@ function Stop-BhCollectorService {
 
     $service = Get-Service -Name $ServiceName -ErrorAction Stop
     if ($service.Status -ne 'Stopped') {
+        Write-BhLog "Stopping service '$ServiceName' (current status: $($service.Status))."
         Stop-Service -Name $ServiceName -Force -ErrorAction Stop
         Wait-BhServiceStatus -ServiceName $ServiceName -Status Stopped -TimeoutSec $TimeoutSec
     }
@@ -542,9 +609,11 @@ function Start-BhCollectorService {
 
     $service = Get-Service -Name $ServiceName -ErrorAction Stop
     if ($service.Status -ne 'Running') {
+        Write-BhLog "Starting service '$ServiceName' (current status: $($service.Status))."
         Start-Service -Name $ServiceName -ErrorAction Stop
     }
     Wait-BhServiceStatus -ServiceName $ServiceName -Status Running -TimeoutSec $TimeoutSec
+    Write-BhLog "Service '$ServiceName' is running."
 }
 
 function Test-BhAdministrator {
@@ -768,8 +837,13 @@ function Invoke-BhSharpHoundUpdate {
         -InstalledVersion $installedVersion `
         -AvailableVersion $availableVersion `
         -Force:$Force
+    $installedText = if ($installedVersion) { $installedVersion.ToString(3) } else { 'Unknown' }
+    Write-BhLog "SharpHound: executable '$ExecutablePath', installed $installedText, available $($availableVersion.ToString(3)), disposition $disposition$(if ($Force) { ' (forced)' })."
 
     if ($disposition -ne 'UpdateAvailable' -or $CheckOnly) {
+        if ($CheckOnly -and $disposition -eq 'UpdateAvailable') {
+            Write-BhLog "SharpHound: check-only mode, no changes made."
+        }
         return [pscustomobject]@{
             Collector        = 'SharpHound'
             InstalledVersion = if ($installedVersion) { $installedVersion.ToString(3) } else { 'Unknown' }
@@ -802,6 +876,7 @@ function Invoke-BhSharpHoundUpdate {
                 '/FORCECLOSEAPPLICATIONS',
                 "/LOG=`"$installerLog`""
             )
+            Write-BhLog "Running SharpHound installer '$($package.ExecutablePath)'. Installer log: '$installerLog'."
             $process = Start-Process `
                 -FilePath $package.ExecutablePath `
                 -ArgumentList $arguments `
@@ -811,6 +886,7 @@ function Invoke-BhSharpHoundUpdate {
             if ($process.ExitCode -ne 0) {
                 throw "SharpHound installer exited with code $($process.ExitCode). See '$installerLog'."
             }
+            Write-BhLog "SharpHound installer exited with code 0."
 
             Start-BhCollectorService -ServiceName $ServiceName -TimeoutSec $ServiceTimeoutSec
             $updatedPath = Get-BhServiceExecutablePath -ServiceName $ServiceName
@@ -822,7 +898,7 @@ function Invoke-BhSharpHoundUpdate {
                 throw "SharpHound installer completed, but '$ExecutablePath' is missing."
             }
             if ($null -eq $updatedVersion -or $updatedVersion -ne $availableVersion) {
-                Write-Warning "SharpHound installer succeeded and the service is running, but '$ExecutablePath' does not report version $availableVersion. The tenant package version will be recorded."
+                Write-BhLog -Level Warning "SharpHound installer succeeded and the service is running, but '$ExecutablePath' does not report version $availableVersion. The tenant package version will be recorded."
             }
 
             Set-BhUpdaterState `
@@ -832,15 +908,17 @@ function Invoke-BhSharpHoundUpdate {
                 -ExecutablePath $ExecutablePath
         }
         catch {
+            Write-BhLog -Level Error "SharpHound update failed: $($_.Exception.Message). Attempting to restart service '$ServiceName'."
             try {
                 Start-BhCollectorService -ServiceName $ServiceName -TimeoutSec $ServiceTimeoutSec
             }
             catch {
-                Write-Warning "SharpHound service recovery failed: $($_.Exception.Message)"
+                Write-BhLog -Level Warning "SharpHound service recovery failed: $($_.Exception.Message)"
             }
             throw
         }
 
+        Write-BhLog "SharpHound updated from $installedText to $($availableVersion.ToString(3))."
         return [pscustomobject]@{
             Collector        = 'SharpHound'
             InstalledVersion = if ($installedVersion) { $installedVersion.ToString(3) } else { 'Unknown' }
@@ -916,8 +994,13 @@ function Invoke-BhAzureHoundUpdate {
         -InstalledVersion $installedVersion `
         -AvailableVersion $availableVersion `
         -Force:$Force
+    $installedText = if ($installedVersion) { $installedVersion.ToString(3) } else { 'Unknown' }
+    Write-BhLog "AzureHound: executable '$ExecutablePath', installed $installedText, available $($availableVersion.ToString(3)), disposition $disposition$(if ($Force) { ' (forced)' })."
 
     if ($disposition -ne 'UpdateAvailable' -or $CheckOnly) {
+        if ($CheckOnly -and $disposition -eq 'UpdateAvailable') {
+            Write-BhLog "AzureHound: check-only mode, no changes made."
+        }
         return [pscustomobject]@{
             Collector        = 'AzureHound'
             InstalledVersion = if ($installedVersion) { $installedVersion.ToString(3) } else { 'Unknown' }
@@ -952,6 +1035,7 @@ function Invoke-BhAzureHoundUpdate {
 
         Stop-BhCollectorService -ServiceName $ServiceName -TimeoutSec $ServiceTimeoutSec
         $serviceStopped = $true
+        Write-BhLog "Backing up '$ExecutablePath' to '$backupPath' and installing the new executable."
         Move-Item -LiteralPath $ExecutablePath -Destination $backupPath
         $replacementStarted = $true
         Move-Item -LiteralPath $pendingPath -Destination $ExecutablePath
@@ -981,7 +1065,7 @@ function Invoke-BhAzureHoundUpdate {
                 -ExecutablePath $ExecutablePath
         }
         catch {
-            Write-Warning "AzureHound was updated, but updater state could not be saved: $($_.Exception.Message)"
+            Write-BhLog -Level Warning "AzureHound was updated, but updater state could not be saved: $($_.Exception.Message)"
         }
 
         try {
@@ -992,9 +1076,10 @@ function Invoke-BhAzureHoundUpdate {
             $backups | Select-Object -Skip $BackupRetentionCount | Remove-Item -Force -ErrorAction Stop
         }
         catch {
-            Write-Warning "AzureHound was updated, but old backups could not be pruned: $($_.Exception.Message)"
+            Write-BhLog -Level Warning "AzureHound was updated, but old backups could not be pruned: $($_.Exception.Message)"
         }
 
+        Write-BhLog "AzureHound updated from $installedText to $($availableVersion.ToString(3))."
         return [pscustomobject]@{
             Collector        = 'AzureHound'
             InstalledVersion = if ($installedVersion) { $installedVersion.ToString(3) } else { 'Unknown' }
@@ -1006,7 +1091,9 @@ function Invoke-BhAzureHoundUpdate {
     }
     catch {
         $updateError = $_
+        Write-BhLog -Level Error "AzureHound update failed: $($updateError.Exception.Message)"
         if ($replacementStarted -and -not $committed) {
+            Write-BhLog "Rolling back AzureHound to '$backupPath'."
             try {
                 Stop-BhCollectorService -ServiceName $ServiceName -TimeoutSec $ServiceTimeoutSec
                 if (Test-Path -LiteralPath $ExecutablePath) {
@@ -1015,8 +1102,10 @@ function Invoke-BhAzureHoundUpdate {
                 Move-Item -LiteralPath $backupPath -Destination $ExecutablePath -Force
                 Start-BhCollectorService -ServiceName $ServiceName -TimeoutSec $ServiceTimeoutSec
                 $serviceStopped = $false
+                Write-BhLog "AzureHound rollback completed."
             }
             catch {
+                Write-BhLog -Level Error "AzureHound rollback failed: $($_.Exception.Message)"
                 throw "AzureHound update failed and rollback also failed: $($updateError.Exception.Message) Rollback error: $($_.Exception.Message)"
             }
         }
@@ -1081,6 +1170,8 @@ function Invoke-BloodHoundCollectorUpdate {
         [switch] $Force
     )
 
+    Write-BhLog "Starting collector update. Tenant: $($BloodHoundUrl.GetLeftPart([UriPartial]::Authority)); collectors: $($Collectors -join ', '); check-only: $([bool] $CheckOnly); force: $([bool] $Force)."
+
     if (-not $CheckOnly -and -not (Test-BhAdministrator)) {
         throw 'Collector updates require an elevated PowerShell session.'
     }
@@ -1111,6 +1202,7 @@ function Invoke-BloodHoundCollectorUpdate {
     if ($currentApiVersion -ne 'v2') {
         throw "Unsupported BloodHound API version '$currentApiVersion'; expected 'v2'."
     }
+    Write-BhLog "Authenticated to BloodHound Enterprise (API $currentApiVersion)."
 
     $manifestResponse = Invoke-BhApiRequest `
         -BaseUri $BloodHoundUrl `
@@ -1145,6 +1237,7 @@ function Invoke-BloodHoundCollectorUpdate {
                     Get-BhPropertyValue -Object $release -Name 'version'
                 )
                 $asset = Select-BhCollectorAsset -Release $release -Collector SharpHound
+                Write-BhLog "SharpHound: tenant offers version $availableVersionText (asset '$($asset.name)')."
 
                 $collectorPath = $SharpHoundPath
                 if ([string]::IsNullOrWhiteSpace($collectorPath)) {
@@ -1182,6 +1275,7 @@ function Invoke-BloodHoundCollectorUpdate {
                     Get-BhPropertyValue -Object $release -Name 'version'
                 )
                 $asset = Select-BhCollectorAsset -Release $release -Collector AzureHound
+                Write-BhLog "AzureHound: tenant offers version $availableVersionText (asset '$($asset.name)')."
 
                 $collectorPath = $AzureHoundPath
                 if ([string]::IsNullOrWhiteSpace($collectorPath)) {
@@ -1209,6 +1303,7 @@ function Invoke-BloodHoundCollectorUpdate {
             }
         }
         catch {
+            Write-BhLog -Level Error "$($collector): $($_.Exception.Message)"
             $results += [pscustomobject]@{
                 Collector        = $collector
                 InstalledVersion = 'Unknown'
@@ -1224,6 +1319,9 @@ function Invoke-BloodHoundCollectorUpdate {
 }
 
 Export-ModuleMember -Function @(
+    'Set-BhLogFile',
+    'Get-BhLogFile',
+    'Write-BhLog',
     'ConvertTo-BhVersion',
     'Get-BhSignatureHeaders',
     'Resolve-BhApiUri',
